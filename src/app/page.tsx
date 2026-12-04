@@ -81,10 +81,14 @@ export default function Home() {
     return () => window.clearTimeout(timer);
   }, [fetchAvailablePeriods]);
 
-  const requestPdf = async (month: string, year: string): Promise<Blob> => {
+  const requestPdf = async (
+    month: string,
+    year: string,
+    mode: "view" | "download" = "view",
+  ): Promise<Blob> => {
     const res = await fetch("/api/payroll/pdf", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ bankAccount: resultAccount, month, year }),
+      body: JSON.stringify({ bankAccount: resultAccount, month, year, mode }),
       cache: "no-store",
     });
     if (!res.ok) throw new Error("ไม่สามารถโหลด PDF ได้");
@@ -96,7 +100,7 @@ export default function Home() {
     // suppress it during the asynchronous PDF request.
     const tab = window.open("", "_blank");
     try {
-      const blob = await requestPdf(month, year);
+      const blob = await requestPdf(month, year, "view");
       const url = URL.createObjectURL(blob);
       if (tab) tab.location.assign(url);
       else window.location.assign(url);
@@ -185,7 +189,7 @@ export default function Home() {
 
   const handleDownload = async (month: string, year: string) => {
     try {
-      const blob = await requestPdf(month, year);
+      const blob = await requestPdf(month, year, "download");
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;

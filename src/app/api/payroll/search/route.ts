@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { readBoundedJson, RequestPayloadTooLarge } from "@/lib/server/bounded-json";
 import { payrollDb } from "@/lib/server/payroll-db";
 import { requirePayrollRateLimit } from "@/lib/server/payroll-rate-limit";
+import { recordPayrollUsageEvent } from "@/lib/server/payroll-stats";
 import { lookupStaffDirectory } from "@/lib/server/staff-directory";
 import { reply, requireSameOrigin, validAccount } from "@/lib/server/route-guards";
 export const dynamic = "force-dynamic";
@@ -33,6 +34,7 @@ export async function POST(req: NextRequest) {
     const employee = matches.length
       ? (await lookupStaffDirectory(bankAccount)) ?? { name: matches[0].name, position: "" }
       : null;
+    await recordPayrollUsageEvent("search");
     return reply({ results: matches, employee });
   } catch {
     return reply({ error: "ค้นหาสลิปไม่สำเร็จ" }, 503);

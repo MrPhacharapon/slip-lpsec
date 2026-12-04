@@ -9,7 +9,7 @@ import { chromium } from "playwright";
 import { PDFDocument, PDFName, PDFDict, PDFRawStream, PDFArray, PDFNumber } from "pdf-lib";
 import { spawn, execFileSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { startMockSupabase, setMockState } from "./mock-supabase-server.mjs";
+import { startMockSupabase, setMockState, getMockUsageStats } from "./mock-supabase-server.mjs";
 
 const base = "http://127.0.0.1:3100";
 const persons = [
@@ -284,6 +284,9 @@ async function main() {
         "/api/admin/storage?path=synthetic.pdf");
       assert.equal(forbiddenOriginal.status(), 401,
         "original source PDF cannot be downloaded by an anonymous visitor");
+      const forbiddenStats = await visitor.request.get(base + "/api/admin/stats");
+      assert.equal(forbiddenStats.status(), 401,
+        "usage statistics summary must require admin authentication");
       const forbiddenStage = await visitor.request.post(base + "/api/admin/slips", {
         headers: { Origin: base }, data: { rows: [] },
       });
@@ -800,6 +803,111 @@ async function main() {
         await page.close();
         console.log("PASS original PDF manual attach: signed upload enables Eye preview and refuses overwrite.");
       } finally { await context.close(); }
+    }
+
+    // Zero-PII usage statistics: staff visits, searches, views, and downloads
+    // update aggregate counters and deduplicated reader counts on /admin, and
+    // gracefully degrade if the stats SQL migration is not yet installed.
+    {
+      const validPdfBase64 = (await printablePdf(browser, "A", [persons[0]], false, "พฤศจิกายน")).toString("base64");
+      const state = {
+        rows: [
+          {
+            id: "77777777-7777-4777-8777-777777777771",
+            name: persons[0].name,
+            bank_account: persons[0].account,
+            month: "พฤศจิกายน",
+            year: "2569",
+            pdf_base64: validPdfBase64,
+          },
+          {
+            id: "77777777-7777-4777-8777-777777777772",
+            name: persons[1].name,
+            bank_account: persons[1].account,
+            month: "พฤศจิกายน",
+            year: "2569",
+            pdf_base64: validPdfBase64,
+          },
+        ],
+        history: [{
+          id: "88888888-8888-4888-8888-888888888888",
+          month: "พฤศจิกายน",
+          year: "2569",
+          file_name: "nov-stats.pdf",
+          storage_path: null,
+          created_at: new Date().toISOString(),
+        }],
+      };
+      const context = await makeSandboxContext(browser, state);
+      const staffContext = await browser.newContext({ acceptDownloads: true });
+      try {
+        const staffPage = await staffContext.newPage();
+        await staffPage.goto(base + "/", { waitUntil: "domcontentloaded" });
+        await staffPage.getByPlaceholder("กรอกเลขบัญชี (ไม่ต้องมีขีด)").fill(persons[0].account);
+        await staffPage.getByRole("button", { name: "ค้นหาใบรับรองการจ่ายเงินเดือน" }).click();
+        await staffPage.getByText("ใบรับรองการจ่ายเงินเดือน ประจำเดือน พฤศจิกายน").waitFor();
+
+        // Click View (opens popup tab)
+        const popupPromise = staffContext.waitForEvent("page");
+        await staffPage.getByRole("button", { name: "ดูไฟล์" }).click();
+        const popup = await popupPromise;
+        await until(() => {
+          const p = getMockUsageStats().usagePeriods.get("2569:พฤศจิกายน");
+          return p && p.viewCount === 1;
+        }, "view count incremented");
+        await popup.close();
+
+        // Click Download by the same staff member
+        const dlPromise = staffPage.waitForEvent("download");
+        await staffPage.getByRole("button", { name: "ดาวน์โหลด" }).click();
+        await dlPromise;
+        await until(() => {
+          const p = getMockUsageStats().usagePeriods.get("2569:พฤศจิกายน");
+          return p && p.downloadCount === 1;
+        }, "download count incremented");
+
+        // Verify Zero-PII: raw bank account never appears in mock stats storage
+        const rawDump = JSON.stringify({
+          periods: [...getMockUsageStats().usagePeriods.entries()],
+          readers: [...getMockUsageStats().usageReaders.entries()].map(([k, v]) => [k, [...v]]),
+        });
+        assert.ok(!rawDump.includes(persons[0].account), "raw bank account must never be stored in stats");
+
+        // Admin opens /admin and sees live aggregate & per-period stats
+        const adminPage = await context.newPage();
+        const adminErrors = [];
+        adminPage.on("pageerror", err => adminErrors.push(String(err)));
+        await adminPage.goto(base + "/admin", { waitUntil: "domcontentloaded" });
+        await adminPage.getByTestId("admin-usage-stats").waitFor();
+        await adminPage.getByTestId("period-stats-พฤศจิกายน-2569").waitFor();
+
+        const periodText = await adminPage.getByTestId("period-stats-พฤศจิกายน-2569").innerText();
+        assert.match(periodText, /รับสลิปแล้ว 1\/2 คน/);
+        assert.match(periodText, /ดู 1 ครั้ง/);
+        assert.match(periodText, /โหลด 1 ครั้ง/);
+        assert.equal(await adminPage.getByTestId("stat-total-searches").innerText(), "1");
+        assert.equal(await adminPage.getByTestId("stat-total-pdf-views").innerText(), "1");
+        assert.equal(await adminPage.getByTestId("stat-total-pdf-downloads").innerText(), "1");
+        assert.deepEqual(adminErrors, []);
+
+        // Graceful degradation when stats SQL schema is not yet applied
+        state.usageSchemaMissing = true;
+        await adminPage.getByRole("button", { name: "รีเฟรชสถิติ" }).click();
+        await adminPage.getByText("ยังไม่ได้เปิดใช้งานตารางสถิติในฐานข้อมูล Supabase").waitFor();
+        const stillWorks = await staffContext.request.post(base + "/api/payroll/pdf", {
+          headers: { Origin: base },
+          data: { bankAccount: persons[0].account, month: "พฤศจิกายน", year: "2569", mode: "download" },
+        });
+        assert.equal(stillWorks.status(), 200, "missing stats schema must never block slip downloads");
+        assert.deepEqual(adminErrors, []);
+
+        await adminPage.close();
+        await staffPage.close();
+        console.log("PASS Zero-PII usage statistics: views, downloads, 1/2 unique readers, and graceful fallback.");
+      } finally {
+        await staffContext.close();
+        await context.close();
+      }
     }
 
     // An HTTP 200 is not sufficient evidence that a batch was saved.

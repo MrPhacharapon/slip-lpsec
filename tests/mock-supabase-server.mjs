@@ -6,13 +6,22 @@ let current = { rows: [], history: [] };
 let rateBuckets = new Map();
 let storageObjects = new Map();
 let signedUploadTokens = new Map();
+let usageDaily = new Map();
+let usagePeriods = new Map();
+let usageReaders = new Map();
 export function setMockState(next) {
   current = next;
   rateBuckets = new Map();
   storageObjects = new Map();
   signedUploadTokens = new Map();
+  usageDaily = new Map();
+  usagePeriods = new Map();
+  usageReaders = new Map();
 }
 export function getMockStorage() { return storageObjects; }
+export function getMockUsageStats() {
+  return { usageDaily, usagePeriods, usageReaders };
+}
 
 function filterRows(values, params) {
   let rows = values.slice();
@@ -165,14 +174,98 @@ export async function startMockSupabase() {
       "/rest/v1/rpc/inspect_published_payroll_deletion",
       "/rest/v1/rpc/delete_published_payroll_period",
     ].includes(url.pathname);
+    const isUsageStatsRpc = [
+      "/rest/v1/rpc/record_payroll_usage_event",
+      "/rest/v1/rpc/get_payroll_usage_summary",
+    ].includes(url.pathname);
     if (!table && !isPayrollRpc && !isRecoveryRpc && !isPublishedDeletionRpc &&
-        !isHistoryReorderRpc &&
+        !isHistoryReorderRpc && !isUsageStatsRpc &&
         url.pathname !== "/rest/v1/rpc/check_payroll_rate_limit") {
       res.writeHead(404); res.end("{}"); return;
     }
     let payload = "";
     for await (const chunk of req) payload += chunk.toString();
     const headers = { "Content-Type": "application/json; charset=utf-8", "Content-Range": "*/*" };
+    if (isUsageStatsRpc) {
+      if (current.usageSchemaMissing) {
+        res.writeHead(404, headers);
+        res.end(JSON.stringify({ code: "PGRST202", message: "Could not find the function" }));
+        return;
+      }
+      try {
+        if (req.method !== "POST") { res.writeHead(405, headers); res.end("{}"); return; }
+        const todayKey = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "Asia/Bangkok",
+        }).format(new Date());
+        if (url.pathname.endsWith("/record_payroll_usage_event")) {
+          const { p_event, p_month, p_year, p_account_hash } = JSON.parse(payload || "{}");
+          if (!["page_view", "search", "pdf_view", "pdf_download"].includes(p_event)) {
+            res.writeHead(200, headers); res.end("false"); return;
+          }
+          const daily = usageDaily.get(todayKey) ?? {
+            pageViews: 0, searches: 0, pdfViews: 0, pdfDownloads: 0,
+          };
+          if (p_event === "page_view") daily.pageViews += 1;
+          if (p_event === "search") daily.searches += 1;
+          if (p_event === "pdf_view") daily.pdfViews += 1;
+          if (p_event === "pdf_download") daily.pdfDownloads += 1;
+          usageDaily.set(todayKey, daily);
+
+          if ((p_event === "pdf_view" || p_event === "pdf_download") && p_month && p_year) {
+            const pKey = `${p_year}:${p_month}`;
+            const pEntry = usagePeriods.get(pKey) ?? { viewCount: 0, downloadCount: 0 };
+            if (p_event === "pdf_view") pEntry.viewCount += 1;
+            if (p_event === "pdf_download") pEntry.downloadCount += 1;
+            usagePeriods.set(pKey, pEntry);
+            if (typeof p_account_hash === "string" && /^[0-9a-f]{64}$/.test(p_account_hash)) {
+              const rSet = usageReaders.get(pKey) ?? new Set();
+              rSet.add(p_account_hash);
+              usageReaders.set(pKey, rSet);
+            }
+          }
+          res.writeHead(200, headers); res.end("true");
+          return;
+        }
+
+        // get_payroll_usage_summary
+        const today = usageDaily.get(todayKey) ?? {
+          pageViews: 0, searches: 0, pdfViews: 0, pdfDownloads: 0,
+        };
+        const totals = { pageViews: 0, searches: 0, pdfViews: 0, pdfDownloads: 0 };
+        for (const d of usageDaily.values()) {
+          totals.pageViews += d.pageViews;
+          totals.searches += d.searches;
+          totals.pdfViews += d.pdfViews;
+          totals.pdfDownloads += d.pdfDownloads;
+        }
+        const seenPeriods = new Set();
+        const periods = [];
+        for (const h of current.history) {
+          const pKey = `${h.year}:${h.month}`;
+          if (seenPeriods.has(pKey)) continue;
+          seenPeriods.add(pKey);
+          const totalSlips = current.rows.filter(
+            r => r.month === h.month && r.year === h.year
+          ).length;
+          const pStat = usagePeriods.get(pKey) ?? { viewCount: 0, downloadCount: 0 };
+          const uniqueReaders = (usageReaders.get(pKey) ?? new Set()).size;
+          periods.push({
+            month: h.month,
+            year: h.year,
+            totalSlips,
+            uniqueReaders,
+            viewCount: pStat.viewCount,
+            downloadCount: pStat.downloadCount,
+          });
+        }
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ todayDate: todayKey, today, totals, periods }));
+      } catch (error) {
+        res.writeHead(500, headers);
+        res.end(JSON.stringify({ error: String(error) }));
+      }
+      return;
+    }
     if (isHistoryReorderRpc) {
       try {
         if (req.method !== "POST") { res.writeHead(405, headers); res.end("{}"); return; }

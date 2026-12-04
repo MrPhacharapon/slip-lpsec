@@ -2,21 +2,23 @@ import { NextRequest } from "next/server";
 import { readBoundedJson, RequestPayloadTooLarge } from "@/lib/server/bounded-json";
 import { payrollDb } from "@/lib/server/payroll-db";
 import { requirePayrollRateLimit } from "@/lib/server/payroll-rate-limit";
+import { recordPayrollUsageEvent } from "@/lib/server/payroll-stats";
 import { noStoreHeaders, reply, requireSameOrigin, validAccount, validPeriod } from "@/lib/server/route-guards";
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   const rejected = requireSameOrigin(req);
   if (rejected) return rejected;
-  let input: { bankAccount?: string; month?: string; year?: string } | null;
+  let input: { bankAccount?: string; month?: string; year?: string; mode?: unknown } | null;
   try {
     input = await readBoundedJson(req, 1024) as typeof input;
   } catch (error) {
     return reply({ error: "ข้อมูลค้นหาไม่ถูกต้องหรือมีขนาดใหญ่เกินกำหนด" },
       error instanceof RequestPayloadTooLarge ? 413 : 400);
   }
-  const { bankAccount, month, year } = input ?? {};
-  if (!validAccount(bankAccount) || !validPeriod(month, year))
+  const { bankAccount, month, year, mode } = input ?? {};
+  if (!validAccount(bankAccount) || !validPeriod(month, year) ||
+      (mode !== undefined && mode !== "view" && mode !== "download"))
     return reply({ error: "ข้อมูลค้นหาไม่ถูกต้อง" }, 400);
   try {
     const limited = await requirePayrollRateLimit(req, "pdf", bankAccount);
@@ -33,6 +35,10 @@ export async function POST(req: NextRequest) {
     const pdf = Buffer.from(data[0].pdf_base64, "base64");
     if (pdf.length < 8 || pdf.length > 12_000_000 || pdf.subarray(0, 5).toString() !== "%PDF-")
       return reply({ error: "ไฟล์สลิปไม่สมบูรณ์" }, 422);
+    await recordPayrollUsageEvent(
+      mode === "download" ? "pdf_download" : "pdf_view",
+      { month, year, bankAccount },
+    );
     return new Response(new Uint8Array(pdf), {
       status: 200,
       headers: { ...noStoreHeaders, "Content-Type": "application/pdf",

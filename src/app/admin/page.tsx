@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { UploadCloud, Settings, FileText, CheckCircle2, History, Trash2, GripVertical, Eye } from "lucide-react";
+import { UploadCloud, Settings, FileText, CheckCircle2, History, Trash2, GripVertical, Eye, BarChart3, Users, Search, Download, RefreshCw } from "lucide-react";
 import { PDFDocument } from 'pdf-lib';
 import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
 import type { DropResult } from '@hello-pangea/dnd';
@@ -36,6 +36,30 @@ type HistoryItem = {
   created_at: string;
 };
 
+type UsageCounterGroup = {
+  pageViews: number;
+  searches: number;
+  pdfViews: number;
+  pdfDownloads: number;
+};
+
+type PeriodUsageStat = {
+  month: string;
+  year: string;
+  totalSlips: number;
+  uniqueReaders: number;
+  viewCount: number;
+  downloadCount: number;
+};
+
+type UsageSummary = {
+  schemaReady: boolean;
+  todayDate: string | null;
+  today: UsageCounterGroup;
+  totals: UsageCounterGroup;
+  periods: PeriodUsageStat[];
+};
+
 function AdminPageContent() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
   const router = useRouter();
@@ -52,6 +76,8 @@ function AdminPageContent() {
   const [isMounted, setIsMounted] = useState(false);
 
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
+  const [usageStats, setUsageStats] = useState<UsageSummary | null>(null);
+  const [statsRefreshing, setStatsRefreshing] = useState(false);
   const [stagedReview, setStagedReview] = useState<StagedReview | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
 
@@ -60,6 +86,22 @@ function AdminPageContent() {
     if (!response.ok) throw new Error("โหลดประวัติไม่สำเร็จ");
     const { history } = await response.json();
     setHistoryItems(history);
+  }, []);
+
+  const fetchUsageStats = useCallback(async () => {
+    try {
+      setStatsRefreshing(true);
+      const response = await fetch("/api/admin/stats", { cache: "no-store" });
+      if (!response.ok) return;
+      const summary = (await response.json()) as UsageSummary;
+      if (summary && typeof summary === "object" && typeof summary.schemaReady === "boolean") {
+        setUsageStats(summary);
+      }
+    } catch {
+      // Non-critical telemetry UI: never interrupt admin workflow on failure.
+    } finally {
+      setStatsRefreshing(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -73,9 +115,10 @@ function AdminPageContent() {
         void fetchHistory().catch(() => {
           if (active) alert("ไม่สามารถโหลดประวัติสลิปได้ กรุณารีเฟรชหน้าจอแล้วตรวจสอบอีกครั้ง");
         });
+        void fetchUsageStats();
       }).catch(() => { if (active) { setIsAuthenticated(false); router.push("/"); } });
     return () => { active = false; };
-  }, [router, fetchHistory]);
+  }, [router, fetchHistory, fetchUsageStats]);
 
   const handleDragEnd = (result: DropResult) => {
     if (!result.destination) return;
@@ -306,6 +349,7 @@ function AdminPageContent() {
       setFile(null);
       try {
         await fetchHistory();
+        void fetchUsageStats();
       } catch {
         alert("เผยแพร่สลิปสำเร็จแล้ว แต่โหลดประวัติไม่สำเร็จ กรุณารีเฟรชหน้าจอเพื่อตรวจสอบ ห้ามอัปโหลดซ้ำ");
       }
@@ -556,6 +600,90 @@ function AdminPageContent() {
           >
             ออกจากระบบ
           </button>
+        </div>
+
+        {/* Zero-PII Usage Statistics Overview */}
+        <div className="glass-panel p-6 bg-white/70" data-testid="admin-usage-stats">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+            <div className="flex items-center gap-2 text-slate-800">
+              <BarChart3 className="w-5 h-5 text-emerald-500" />
+              <div>
+                <h2 className="font-semibold">สถิติการเข้าใช้งานระบบ</h2>
+                <p className="text-xs text-slate-500">
+                  บันทึกเฉพาะจำนวนรวมแบบไม่ระบุตัวตน (Zero-PII)
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchUsageStats()}
+              disabled={statsRefreshing}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-emerald-700 bg-white/80 hover:bg-emerald-50 rounded-lg border border-slate-200 transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${statsRefreshing ? "animate-spin" : ""}`} />
+              รีเฟรชสถิติ
+            </button>
+          </div>
+
+          {usageStats && !usageStats.schemaReady ? (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-800">
+              ยังไม่ได้เปิดใช้งานตารางสถิติในฐานข้อมูล Supabase (ระบบค้นหาและดาวน์โหลดสลิปทำงานได้ตามปกติ)
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white/90 border border-slate-100 rounded-2xl p-4 shadow-sm">
+                <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
+                  <span>เข้าชมหน้าเว็บ</span>
+                  <Users className="w-4 h-4 text-emerald-500" />
+                </div>
+                <div className="text-2xl font-bold text-slate-800" data-testid="stat-total-page-views">
+                  {(usageStats?.totals.pageViews ?? 0).toLocaleString("th-TH")}
+                </div>
+                <div className="text-xs text-emerald-700 mt-1">
+                  วันนี้ {(usageStats?.today.pageViews ?? 0).toLocaleString("th-TH")} ครั้ง
+                </div>
+              </div>
+
+              <div className="bg-white/90 border border-slate-100 rounded-2xl p-4 shadow-sm">
+                <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
+                  <span>ค้นหาสลิป</span>
+                  <Search className="w-4 h-4 text-teal-500" />
+                </div>
+                <div className="text-2xl font-bold text-slate-800" data-testid="stat-total-searches">
+                  {(usageStats?.totals.searches ?? 0).toLocaleString("th-TH")}
+                </div>
+                <div className="text-xs text-teal-700 mt-1">
+                  วันนี้ {(usageStats?.today.searches ?? 0).toLocaleString("th-TH")} ครั้ง
+                </div>
+              </div>
+
+              <div className="bg-white/90 border border-slate-100 rounded-2xl p-4 shadow-sm">
+                <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
+                  <span>เปิดดูไฟล์ (View)</span>
+                  <Eye className="w-4 h-4 text-sky-500" />
+                </div>
+                <div className="text-2xl font-bold text-slate-800" data-testid="stat-total-pdf-views">
+                  {(usageStats?.totals.pdfViews ?? 0).toLocaleString("th-TH")}
+                </div>
+                <div className="text-xs text-sky-700 mt-1">
+                  วันนี้ {(usageStats?.today.pdfViews ?? 0).toLocaleString("th-TH")} ครั้ง
+                </div>
+              </div>
+
+              <div className="bg-white/90 border border-slate-100 rounded-2xl p-4 shadow-sm">
+                <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
+                  <span>ดาวน์โหลดไฟล์</span>
+                  <Download className="w-4 h-4 text-indigo-500" />
+                </div>
+                <div className="text-2xl font-bold text-slate-800" data-testid="stat-total-pdf-downloads">
+                  {(usageStats?.totals.pdfDownloads ?? 0).toLocaleString("th-TH")}
+                </div>
+                <div className="text-xs text-indigo-700 mt-1">
+                  วันนี้ {(usageStats?.today.pdfDownloads ?? 0).toLocaleString("th-TH")} ครั้ง
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -822,6 +950,26 @@ function AdminPageContent() {
                                     <span className="w-1 h-1 rounded-full bg-slate-300 hidden sm:block" />
                                     <span className="truncate">{item.file_name}</span>
                                   </div>
+                                  {(() => {
+                                    if (!usageStats?.schemaReady) return null;
+                                    const pStat = usageStats.periods.find(
+                                      p => p.month === item.month && p.year === item.year
+                                    );
+                                    if (!pStat) return null;
+                                    return (
+                                      <div className="flex flex-wrap items-center gap-1.5 mt-2 text-[11px]" data-testid={`period-stats-${item.month}-${item.year}`}>
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/70 font-medium">
+                                          รับสลิปแล้ว {pStat.uniqueReaders}/{pStat.totalSlips} คน
+                                        </span>
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200/70">
+                                          ดู {pStat.viewCount} ครั้ง
+                                        </span>
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                                          โหลด {pStat.downloadCount} ครั้ง
+                                        </span>
+                                      </div>
+                                    );
+                                  })()}
                                 </div>
 
                                 <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto justify-end mt-2 sm:mt-0">
